@@ -1,0 +1,288 @@
+#define TARGET_SHEET "Data!A1"
+
+// --- Hardware Pins ---
+#define HX711_DOUT 18
+#define HX711_CLK  19
+#define LED_PIN 2
+#define DEBUG_PIN_IN 22   // Input with pullup
+#define DEBUG_PIN_GND 23  // Driven LOW to act as a ground for the jumper
+#define THERM_PIN 34      // MUST be an ADC1 pin (32-39); ADC2 doesn't work with WiFi
+#define THERM_ON_TOP false
+                          // true: 3V3 -> Thermistor -> ADC node -> 10k -> GND
+                          // false: 3V3 -> 10k -> ADC node -> Thermistor -> GND
+
+// Temperature Sensor
+const float R_FIXED = 10000.0;   // Fixed resistor (ohms)
+const float VCC_MV = 3300.0;     // Divider supply voltage in mV
+
+// Steinhart-Hart coefficients from T001 calibration (7-53 degC, ~+/-0.5 degC)
+const double SH_A = 1.48588541e-3;
+const double SH_B = 1.70927942e-4;
+const double SH_C = 3.70206998e-7;
+
+HX711 scale;
+
+// Calibration Settings
+const long CALIBRATION_OFFSET = -239865;
+const float CALIBRATION_SCALE = -470.55;
+
+// --- Global Variables ---
+bool isDebug = false;
+const char* ntpServer = "pool.ntp.org";
+unsigned long lastDebugTime = 0;
+const unsigned long debugInterval = 30000;
+
+// --- Helper Functions ---
+template <typename T> void debugPrint(T msg) { if (isDebug) Serial.print(msg); }
+template <typename T> void debugPrintln(T msg) { if (isDebug) Serial.println(msg); }
+
+void tokenStatusCallback(TokenInfo info);
+void sendDataToSheet();
+
+unsigned long getTimeUTC() {
+  time_t now;
+  struct tm timeinfo;
+  if (!getLocalTime(&timeinfo)) return 0;
+  time(&now);
+  return now;
+}
+
+// Returns temperature in degC, or -999 on a sensor fault (open/short circuit).
+// Also outputs thermistor resistance (ohms) and averaged ADC voltage (mV).
+float readTemperature(float &rThermOhm, float &adcMv) {
+  const int N = 32;
+  float sum = 0;
+  for (int i = 0; i < N; i++) {
+    sum += analogReadMilliVolts(THERM_PIN);
+    delay(2);
+  }
+  adcMv = sum / N;
+  rThermOhm = -1;
+
+  // Fault check: node stuck near GND or 3V3 means open or shorted sensor/wiring
+  if (adcMv < 50 || adcMv > (VCC_MV - 50)) return -999.0;
+
+  if (THERM_ON_TOP) {
+    rThermOhm = R_FIXED * (VCC_MV - adcMv) / adcMv;
+  } else {
+    rThermOhm = R_FIXED * adcMv / (VCC_MV - adcMv);
+  }
+
+  double lnR = log((double)rThermOhm);
+  double invT = SH_A + SH_B * lnR + SH_C * lnR * lnR * lnR;
+  return (float)(1.0 / invT - 273.15);
+}
+
+void connectWiFiWithRetry() {
+  debugPrint("Connecting to Wi-Fi...");
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+  int attempts = 0;
+  while (WiFi.status() != WL_CONNECTED && attempts < 30) {
+    debugPrint(".");
+    delay(500);
+    attempts++;
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    debugPrintln("\nConnected!");
+    return;
+  }
+
+  // First failure: Wait 3 minutes
+  debugPrintln("\nWiFi failed. Waiting 3 minutes before retry...");
+  delay(180000); // 3 minutes
+
+  // Retry Wi-Fi
+  debugPrint("Retrying Wi-Fi...");
+  WiFi.disconnect();
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  attempts = 0;
+
+  while (WiFi.status() != WL_CONNECTED && attempts < 30) {
+    debugPrint(".");
+    delay(500);
+    attempts++;
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    debugPrintln("\nConnected on retry!");
+    return;
+  }
+
+  // Second failure: Flash LED and return to normal action
+  debugPrintln("\nWiFi failed again. Skipping upload for this cycle.");
+  digitalWrite(LED_PIN, HIGH);
+  delay(3000);
+  digitalWrite(LED_PIN, LOW);
+  return;
+}
+
+void setup() {
+  // 1. Setup Debug Pins
+  pinMode(DEBUG_PIN_GND, OUTPUT);
+  digitalWrite(DEBUG_PIN_GND, LOW);
+  pinMode(DEBUG_PIN_IN, INPUT_PULLUP);
+
+  delay(50);
+
+  // 2. Check if D22 and D23 are shorted
+  isDebug = (digitalRead(DEBUG_PIN_IN) == LOW);
+
+  if (isDebug) {
+    Serial.begin(115200);
+    delay(1000);
+    debugPrintln("\n\n=== DEBUG MODE ENABLED ===");
+  }
+
+  // 3. Setup Error LED
+  pinMode(LED_PIN, OUTPUT);
+  digitalWrite(LED_PIN, LOW);
+
+  // 4. Connect to Wi-Fi
+  connectWiFiWithRetry();
+
+  // 5. Configure Time via NTP and WAIT for sync
+  configTime(0, 0, ntpServer);
+  debugPrint("Synchronizing time via NTP...");
+  struct tm timeinfo;
+  int ntpTimeout = 0;
+
+  while (!getLocalTime(&timeinfo) && ntpTimeout < 30) {
+    debugPrint(".");
+    delay(500);
+    ntpTimeout++;
+  }
+
+  if (ntpTimeout < 30) {
+    debugPrintln("\nTime synchronized successfully!");
+  } else {
+    debugPrintln("\nTime sync timed out.");
+  }
+
+  // 6. Temperature sensor ADC
+  analogReadResolution(12);
+  analogSetPinAttenuation(THERM_PIN, ADC_11db); // 0-~3.1 V range
+
+  // 7. Initialize Scale
+  debugPrintln("Initializing HX711 scale...");
+  scale.begin(HX711_DOUT, HX711_CLK);
+  scale.power_down();
+  delay(10);
+  scale.power_up();
+  scale.set_scale(CALIBRATION_SCALE);
+  scale.set_offset(CALIBRATION_OFFSET);
+
+  // 8. Setup Google Sheets
+  // Credential definitions excluded from public code.
+  GSheet.setTokenCallback(tokenStatusCallback);
+  GSheet.setPrerefreshSeconds(10 * 60);
+  GSheet.begin(CLIENT_EMAIL, PROJECT_ID, PRIVATE_KEY);
+
+  // 9. Production Mode: Single read, log, and deep sleep
+  if (!isDebug) {
+    if (WiFi.status() == WL_CONNECTED) {
+      unsigned long authStart = millis();
+
+      while (!GSheet.ready() && millis() - authStart < 20000) {
+        delay(100);
+      }
+
+      if (GSheet.ready()) {
+        sendDataToSheet();
+      } else {
+        debugPrintln("Google Auth timed out.");
+      }
+    }
+
+    debugPrintln("Going to Deep Sleep...");
+    uint64_t sleepUs = (uint64_t)SLEEP_MINUTES * 60 * 1000000ULL;
+    esp_sleep_enable_timer_wakeup(sleepUs);
+
+    scale.power_down();
+    esp_deep_sleep_start();
+  }
+}
+
+void loop() {
+  // Runs ONLY in Debug Mode
+  if (isDebug) {
+    bool ready = GSheet.ready();
+
+    if (ready && millis() - lastDebugTime > debugInterval) {
+      lastDebugTime = millis();
+      sendDataToSheet();
+    }
+  }
+}
+
+void sendDataToSheet() {
+  debugPrintln("\nReading scale...");
+
+  long w1_raw = 0;
+  float weight = 0.0;
+  float tempRes = 0, tempMv = 0;
+
+  if (scale.wait_ready_timeout(1000)) {
+    w1_raw = scale.read();
+    weight = scale.get_units(5);
+  } else {
+    debugPrintln("Error: HX711 not responding.");
+  }
+
+  String modeStr = isDebug ? "DEBUG" : "PRODUCTION";
+  unsigned long time_UTC = getTimeUTC();
+  unsigned long time_ESP = millis();
+  float tempC = readTemperature(tempRes, tempMv);
+
+  debugPrint("Mode: "); debugPrint(modeStr);
+  debugPrint(" | UTC: "); debugPrint(time_UTC);
+  debugPrint(" | ESP ms: "); debugPrint(time_ESP);
+  debugPrint(" | Weight: "); debugPrint(weight);
+  debugPrint(" | Raw: "); debugPrintln(w1_raw);
+  debugPrint(" | Temp C: "); debugPrint(tempC);
+  debugPrint(" | Rtherm: "); debugPrint(tempRes);
+  debugPrint(" | ADC mV: "); debugPrintln(tempMv);
+
+  // Safe JSON Array construction using FirebaseJsonArray
+  FirebaseJson response;
+  FirebaseJson valueRange;
+  FirebaseJsonArray row;
+
+  row.add(modeStr);
+  row.add((uint32_t)time_UTC);
+  row.add((uint32_t)time_ESP);
+  row.add(weight);
+  row.add(w1_raw);
+  row.add(tempC);     // F: Temperature (degC), -999 = sensor fault
+  row.add(tempRes);   // G: Thermistor resistance (ohm)
+  row.add(tempMv);    // H: ADC node voltage (mV)
+
+  FirebaseJsonArray rows;
+  rows.add(row);
+
+  valueRange.add("majorDimension", "ROWS");
+  valueRange.set("values", rows);
+
+  debugPrintln("Appending to Google Sheet...");
+
+  bool success = GSheet.values.append(&response, spreadsheetId, TARGET_SHEET, &valueRange);
+
+  if (success) {
+    debugPrintln("Successfully written to sheet!");
+  } else {
+    debugPrintln("Failed to write to sheet: ");
+    debugPrintln(GSheet.errorReason().c_str());
+  }
+}
+
+void tokenStatusCallback(TokenInfo info) {
+  if (isDebug) {
+    if (info.status == token_status_error) {
+      Serial.printf("Token info: type = %s, status = %s\n", GSheet.getTokenType(info).c_str(), GSheet.getTokenStatus(info).c_str());
+      Serial.printf("Token error: %s\n", GSheet.getTokenError(info).c_str());
+    } else {
+      Serial.printf("Token info: type = %s, status = %s\n", GSheet.getTokenType(info).c_str(), GSheet.getTokenStatus(info).c_str());
+    }
+  }
+}
